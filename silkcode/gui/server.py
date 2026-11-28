@@ -37,7 +37,7 @@ from ..connections import ConnectionMonitor
 from ..context import assemble
 from ..lock import LockError, acquire, lock_state, release
 from ..permissions import PermissionManager
-from ..providers import build_provider
+from ..providers import build_fallbacks, build_provider
 from ..providers.base import AuthError, ProviderError
 from ..lightmodel import checkpoint_summarizer as _checkpoint_summarizer
 from ..project import record_recent_project, remember_workspace, resolve_project
@@ -165,6 +165,7 @@ class AgentSession:
             lock_owner=self.lock_owner,
             summarizer=_checkpoint_summarizer(state.config),
             budget=Budget.from_config(state.config.data, provider_cfg),
+            fallbacks=build_fallbacks(state.config, provider_name, model),
         )
         if data.get("messages"):
             self.agent.messages = data["messages"]
@@ -517,6 +518,9 @@ class GuiState:
             first = output.splitlines()[0] if output else ""
             self.broadcast({"type": "tool_result", "name": data["name"],
                             "output": first[:200], "session": session.id})
+        elif kind == "notice":
+            session.flush_text()
+            self.notify(session, str(data))
 
     def _ask_via_gui(self, prompt: str, session_id: int | None = None,
                      pm: "PermissionManager | None" = None) -> str:
@@ -900,6 +904,7 @@ class GuiState:
                                                 api_key=self.config.api_key_for(provider_cfg))
         session.agent.model = model
         session.agent.budget = Budget.from_config(self.config.data, provider_cfg)
+        session.agent.fallbacks = build_fallbacks(self.config, provider_name, model)
         session.provider_name, session.spec = provider_name, spec
         session.data["model"] = spec
         self.store.set_active(self.instance, session.id)

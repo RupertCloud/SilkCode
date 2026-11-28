@@ -9,7 +9,8 @@ from typing import Callable
 
 from ..checkpoints import Checkpoints
 from ..permissions import PermissionManager
-from ..providers.base import ChatResult, ModelProvider, ProviderError, ToolCall, Usage
+from ..providers.base import (AuthError, ChatResult, ModelProvider, ProviderError, ToolCall,
+                              TransientProviderError, Usage)
 from ..tools import TOOLS, openai_schemas
 from ..workspace import ToolError, Workspace
 from .loopguard import LoopGuard
@@ -62,6 +63,7 @@ class Agent:
         redact_output: bool = True,
         summarizer=None,
         budget=None,
+        fallbacks=None,
     ):
         # `summarizer` (optional): transcript -> checkpoint text, run on a
         # configured light model (lightmodel.py). When present, turns that
@@ -69,6 +71,11 @@ class Agent:
         # instead of vanishing.
         self.summarizer = summarizer
         self.budget = budget  # silkcode.budget.Budget, or None for no cap
+        # [(provider, model)] tried in order when the model is unreachable
+        # (TransientProviderError). Sticky for the rest of the turn; the next
+        # turn tries the configured model first again.
+        self.fallbacks: list[tuple[ModelProvider, str]] = list(fallbacks or [])
+        self._failed_over: tuple[ModelProvider, str] | None = None
         self.provider = provider
         self.model = model
         self.workspace = workspace
@@ -140,6 +147,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self.last_stop = StopReason.ERROR  # until a return below says otherwise
         self._loop_guard.reset()
+        self._failed_over = None
         loop_warned = False
         loop_desc = None
         try:
@@ -301,15 +309,37 @@ class Agent:
         schemas = openai_schemas()
         if self.mcp is not None:
             schemas = schemas + self.mcp.tool_schemas()
-        result = None
-        for kind, data in self.provider.stream(self.model, self.messages, tools=schemas):
-            if kind == "text":
-                self.on_event("text", data)
-            elif kind == "result":
-                result = data
-        if result is None:
-            raise ProviderError(f"{self.provider.name}: stream ended without a result")
-        return result
+        candidates = [self._failed_over] if self._failed_over else [(self.provider, self.model)]
+        if not self._failed_over:
+            candidates += self.fallbacks
+        first_error: TransientProviderError | None = None
+        for i, (provider, model) in enumerate(candidates):
+            streamed = False
+            try:
+                result = None
+                for kind, data in provider.stream(model, self.messages, tools=schemas):
+                    if kind == "text":
+                        streamed = True
+                        self.on_event("text", data)
+                    elif kind == "result":
+                        result = data
+                if result is None:
+                    raise ProviderError(f"{provider.name}: stream ended without a result")
+            except (TransientProviderError, AuthError) as exc:
+                # The configured model's key problem is the user's to fix: say so.
+                # A fallback's is only a reason to try the next one.
+                if streamed or (i == 0 and not isinstance(exc, TransientProviderError)):
+                    raise
+                first_error = first_error or exc
+                if i + 1 < len(candidates):
+                    nxt = candidates[i + 1]
+                    self.on_event("notice", f"{provider.name}/{model} is unavailable ({exc}). "
+                                            f"Trying {nxt[0].name}/{nxt[1]} for the rest of this turn.")
+                continue
+            if i > 0:
+                self._failed_over = (provider, model)
+            return result
+        raise first_error
 
     def _append_assistant(self, result: ChatResult) -> None:
         message: dict = {"role": "assistant", "content": result.content or ""}

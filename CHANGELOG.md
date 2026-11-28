@@ -23,6 +23,12 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
   go over, with stop reason `budget`. The dollar cap uses a per-provider `price`
   you set (USD per million input and output tokens); Silk Code ships no prices.
   `/usage` shows the estimated cost. Idea from PraisonAI's `max_budget` (MIT).
+- **Fallback models.** `"fallback_models": [...]` in the config lets a turn go on
+  when its model is unreachable, rate limited or returning 5xx: the agent moves to
+  the next listed model for the rest of the turn and says so in the conversation.
+  Providers now raise `TransientProviderError` for those failures, so a rejected
+  request or a bad key never triggers a switch. Idea from PraisonAI's model
+  failover (MIT).
 
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers

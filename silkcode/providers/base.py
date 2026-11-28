@@ -11,6 +11,14 @@ class ProviderError(RuntimeError):
     """Raised when a provider request fails."""
 
 
+class TransientProviderError(ProviderError):
+    """The provider is down, overloaded or rate limited (network failure, HTTP
+    429 or 5xx) after its own retries. Another provider may well answer, so
+    this is the error a fallback model is for. Request problems (other 4xx)
+    and key problems (AuthError) are not transient: another model would get
+    the same request wrong, or the user has a key to fix."""
+
+
 class AuthError(ProviderError):
     """A provider request failed because of the API key - missing, rejected,
     or expired. Carries where the key is expected to come from, so every
