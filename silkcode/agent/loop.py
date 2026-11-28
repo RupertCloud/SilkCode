@@ -29,6 +29,11 @@ TRUNCATED_TOOL_CHARS = 500
 VERIFY_CALL_PREFIX = "silk_verify_"
 VERIFY_FAILED_NOTE = ("\n\n[Silk Code ran the project's tests after your changes and they "
                       "failed. Fix the failures, or tell the user why you cannot.]")
+EXIT_OK = re.compile(r"^(\[sandbox\] )?exit code: 0$", re.MULTILINE)
+EXIT_FAILED = re.compile(r"^(\[sandbox\] )?exit code: [1-9]\d*$", re.MULTILINE)
+LESSON_NOTE = ("\n\n[Silk Code: this command failed earlier in this turn and passes now. "
+               "If what fixed it is a lesson for this project, not a one-off typo, save it "
+               "with remember(kind=\"failure\"): what failed, why, and what fixed it.]")
 
 # on_event(kind, data): kind in {"text", "tool_start", "tool_result"}
 EventHandler = Callable[[str, object], None]
@@ -134,6 +139,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self._unverified_edits = False
         self._verified_this_turn = False
+        self._failed_commands: set[str] = set()
         try:
             for _ in range(MAX_STEPS):
                 result = self._call_model()
@@ -188,7 +194,7 @@ class Agent:
             output = testing.run_tests(self.workspace, command)
         except Exception as exc:
             output = f"Error: {type(exc).__name__}: {exc}"
-        failed = not re.search(r"^(\[sandbox\] )?exit code: 0$", output, re.MULTILINE)
+        failed = not EXIT_OK.search(output)
         if failed:
             output += VERIFY_FAILED_NOTE
         self._note_source("run_tests", args, output)
@@ -197,10 +203,12 @@ class Agent:
                               "content": self._scrub(output)})
         return failed
 
-    def _track_verification(self, tool, args: dict) -> None:
-        """Note whether files changed since the tests last ran."""
+    def _track_verification(self, tool, args: dict, changed: str | None = None) -> None:
+        """Note whether project files changed since the tests last ran.
+        Silk Code's own state (.silkcode/: memory, plan) does not count."""
         if tool.kind == "write":
-            self._unverified_edits = True
+            if not (changed or "").replace("\\", "/").startswith(".silkcode/"):
+                self._unverified_edits = True
         elif tool.name == "run_tests":
             self._unverified_edits = False
         elif tool.name == "run_command":
@@ -211,6 +219,16 @@ class Agent:
                 test_command = None
             if test_command and test_command in str(args.get("command") or ""):
                 self._unverified_edits = False
+
+    def _lesson_nudge(self, command: str, output: str) -> str:
+        """A command that failed and now passes usually means something was
+        learned. Suggest saving it as a failure memory; the model decides."""
+        if EXIT_FAILED.search(output):
+            self._failed_commands.add(command)
+        elif EXIT_OK.search(output) and command in self._failed_commands:
+            self._failed_commands.discard(command)
+            return LESSON_NOTE
+        return ""
 
     def _scrub(self, output: str) -> str:
         """Remove credentials from tool output before it joins the
@@ -450,7 +468,10 @@ class Agent:
                                _owner=self._lock_owner, **args)
         else:
             output = tool.func(self.workspace, **args)
-        self._track_verification(tool, args)  # only reached when the tool succeeded
+        changed = str(self.workspace.relative(resolved)) if tool.kind == "write" else None
+        self._track_verification(tool, args, changed)  # only reached when the tool succeeded
+        if tool.kind == "command" and command and isinstance(output, str):
+            output += self._lesson_nudge(command, output)
         if tool.kind == "write":
-            output += self.hooks.after_edit(self.workspace, str(self.workspace.relative(resolved)))
+            output += self.hooks.after_edit(self.workspace, changed)
         return output

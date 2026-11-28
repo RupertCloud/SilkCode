@@ -212,3 +212,26 @@ def test_verify_skipped_without_edits_or_when_off(tmp_path):
     ])
     assert agent2.run_turn("make b.js") == "done"  # verify defaults to off
     assert not any(m.get("tool_call_id", "").startswith("silk_verify_") for m in agent2.messages)
+
+
+def test_verify_ignores_silkcode_state_writes(tmp_path):
+    _failing_suite(tmp_path)
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("remember", text="tests use npm", kind="fact")]),
+        ChatResult(content="noted"),
+    ])
+    agent.verify = True
+    assert agent.run_turn("remember this") == "noted"
+
+
+def test_fail_then_pass_suggests_a_failure_memory(tmp_path):
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("run_command", command="test -f ok")]),
+        ChatResult(tool_calls=[tc("write_file", path="ok", content="")]),
+        ChatResult(tool_calls=[tc("run_command", command="test -f ok")]),
+        ChatResult(content="fixed"),
+    ], mode="agent")
+    agent.run_turn("make the check pass")
+    results = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+    assert "remember(kind=\"failure\")" not in results[0]
+    assert "remember(kind=\"failure\")" in results[2]
