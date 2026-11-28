@@ -99,6 +99,8 @@ class Agent:
                 pass  # never let redaction setup stop an agent from starting
         self.redact_output = redact_output
         self.verify = verify
+        from ..hooks import HookRunner
+        self.hooks = HookRunner(permissions)
         self._unverified_edits = False
         self._verified_this_turn = False
         system = SYSTEM_PROMPT.format(root=workspace.root, platform=platform.platform())
@@ -440,10 +442,15 @@ class Agent:
                             "step in your plan instead; it runs once the user "
                             "approves and switches mode.")
                 return "User denied permission to run this command."
+            blocked = self.hooks.before_command(self.workspace, command) if command else None
+            if blocked:
+                return blocked
         if getattr(tool, "owner_aware", False):
             output = tool.func(self.workspace, _registry=self._fp_registry,
                                _owner=self._lock_owner, **args)
         else:
             output = tool.func(self.workspace, **args)
         self._track_verification(tool, args)  # only reached when the tool succeeded
+        if tool.kind == "write":
+            output += self.hooks.after_edit(self.workspace, str(self.workspace.relative(resolved)))
         return output
