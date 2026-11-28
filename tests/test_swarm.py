@@ -327,7 +327,7 @@ def test_run_swarm_skips_tester_when_tests_pass(tmp_path, stub_server, monkeypat
         sse_response(content=json.dumps({"critique": f"{_TODO} left behind", "suggestions": [
             {"title": f"Remove the {_TODO} marker", "detail": f"Delete the {_TODO} comment in app.py"}]}),
                      usage={"prompt_tokens": 20, "completion_tokens": 6}),
-        sse_response(tool_calls=[("edit_file", json.dumps(
+        sse_response(tool_calls=[("read_file", json.dumps({"path": "app.py"})), ("edit_file", json.dumps(
             {"path": "app.py", "old_string": f"# {_TODO}: remove me\n", "new_string": ""}))],
                      usage={"prompt_tokens": 20, "completion_tokens": 6}),
         sse_response(content=f"Removed the {_TODO}.", usage={"prompt_tokens": 10, "completion_tokens": 3}),

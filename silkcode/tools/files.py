@@ -14,6 +14,10 @@ direct calls) share a module-level anonymous one. Files that were never read
 are written without a check (best-effort); races across processes/machines
 are caught by git at merge time.
 
+Read before edit: when the agent loop passes its registry, an existing file
+must have been read (or written) by that agent before it can be overwritten
+or edited. See _check_read.
+
 Writes are also subject to the advisory per-workspace lock (see silkcode/lock.py):
 an agent that carries an `_owner` (a GUI or CLI session) refuses to write while
 another owner holds a fresh lock, and refreshes the lock on each successful
@@ -116,6 +120,25 @@ def _check_stale(registry: dict, ws: Workspace, path: Path) -> None:
         )
 
 
+def _check_read(registry: dict | None, ws: Workspace, path: Path) -> None:
+    """Refuse to change an existing file this owner has not read.
+
+    Only the agent loop passes its own registry, so only the agent is gated;
+    tests and direct callers (registry None) are not. A file the agent wrote
+    itself counts as read. New files pass. This is the read-before-edit gate:
+    the model must look at what is there before it replaces or edits it.
+    """
+    if registry is None or not path.is_file():
+        return
+    with _fp_lock:
+        known = str(path) in registry.get(str(ws.root), {})
+    if not known:
+        raise ToolError(
+            f"{ws.relative(path)} exists and you have not read it in this session. "
+            "Read it with read_file first, then retry the change."
+        )
+
+
 def _check_locked(ws: Workspace, owner: str | None) -> None:
     """Refuse writes when another owner holds a fresh workspace lock.
 
@@ -188,6 +211,7 @@ def write_file(ws: Workspace, path: str, content: str,
         return f"Wrote {len(content)} characters to {rel}"
     registry = _registry if _registry is not None else _ANON_REGISTRY
     p = ws.resolve(path)
+    _check_read(_registry, ws, p)
     _check_stale(registry, ws, p)
     _check_locked(ws, _owner)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -222,6 +246,7 @@ def edit_file(ws: Workspace, path: str, old_string: str, new_string: str,
         return f"Replaced {count if replace_all else 1} occurrence(s) in {rel}"
     registry = _registry if _registry is not None else _ANON_REGISTRY
     p = ws.resolve(path)
+    _check_read(_registry, ws, p)
     _check_stale(registry, ws, p)  # before the existence check: a read-then-deleted file is "changed"
     _check_locked(ws, _owner)
     if not p.is_file():

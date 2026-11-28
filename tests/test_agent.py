@@ -121,10 +121,37 @@ def test_agent_run_tests_autodetect(tmp_path):
 def test_agent_checkpoint_revert(tmp_path):
     (tmp_path / "app.py").write_text("v1")
     agent, _ = make_agent(tmp_path, [
-        ChatResult(tool_calls=[tc("write_file", path="app.py", content="v2")]),
+        ChatResult(tool_calls=[tc("read_file", path="app.py"),
+                               tc("write_file", path="app.py", content="v2")]),
         ChatResult(content="updated"),
     ])
     agent.run_turn("update app.py")
     assert (tmp_path / "app.py").read_text() == "v2"
     agent.checkpoints.revert_last()
     assert (tmp_path / "app.py").read_text() == "v1"
+
+
+def test_agent_must_read_before_editing_existing_file(tmp_path):
+    (tmp_path / "app.py").write_text("v1")
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("edit_file", path="app.py", old_string="v1", new_string="v2")]),
+        ChatResult(tool_calls=[tc("write_file", path="app.py", content="v3")]),
+        ChatResult(tool_calls=[tc("read_file", path="app.py"),
+                               tc("edit_file", path="app.py", old_string="v1", new_string="v2")]),
+        ChatResult(content="done"),
+    ])
+    agent.run_turn("change app.py")
+    tool_msgs = [m["content"] for m in agent.messages if m.get("role") == "tool"]
+    assert "have not read it" in tool_msgs[0]
+    assert "have not read it" in tool_msgs[1]
+    assert (tmp_path / "app.py").read_text() == "v2"
+
+
+def test_agent_may_create_and_then_edit_new_file_without_reading(tmp_path):
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("write_file", path="new.py", content="a")]),
+        ChatResult(tool_calls=[tc("edit_file", path="new.py", old_string="a", new_string="b")]),
+        ChatResult(content="done"),
+    ])
+    agent.run_turn("make new.py")
+    assert (tmp_path / "new.py").read_text() == "b"
