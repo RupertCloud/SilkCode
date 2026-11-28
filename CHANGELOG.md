@@ -18,6 +18,11 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
   `stopped`, `max_steps`, `loop` or `error`, and the GUI's `turn_done` event carries
   it as `stop_reason`. A turn that hit the step cap or a loop now says so in the GUI
   and the REPL; before, that note was returned but never shown.
+- **A spending cap per conversation.** `"budget": {"session_tokens": N,
+  "session_usd": X}` in the config stops the agent before the model call that would
+  go over, with stop reason `budget`. The dollar cap uses a per-provider `price`
+  you set (USD per million input and output tokens); Silk Code ships no prices.
+  `/usage` shows the estimated cost. Idea from PraisonAI's `max_budget` (MIT).
 
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers

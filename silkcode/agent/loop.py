@@ -24,6 +24,7 @@ class StopReason(str, Enum):
     STOPPED = "stopped"      # the user stopped the turn
     MAX_STEPS = "max_steps"  # hit MAX_STEPS
     LOOP = "loop"            # repeated itself after being warned once
+    BUDGET = "budget"        # the conversation's token or dollar cap is used up
     ERROR = "error"
 
 
@@ -60,12 +61,14 @@ class Agent:
         lock_owner: str | None = None,
         redact_output: bool = True,
         summarizer=None,
+        budget=None,
     ):
         # `summarizer` (optional): transcript -> checkpoint text, run on a
         # configured light model (lightmodel.py). When present, turns that
         # compaction is about to drop are summarized into a checkpoint
         # instead of vanishing.
         self.summarizer = summarizer
+        self.budget = budget  # silkcode.budget.Budget, or None for no cap
         self.provider = provider
         self.model = model
         self.workspace = workspace
@@ -141,6 +144,11 @@ class Agent:
         loop_desc = None
         try:
             for _ in range(MAX_STEPS):
+                over = self.budget.exceeded(self.usage) if self.budget else None
+                if over:
+                    self.last_stop = StopReason.BUDGET
+                    return (f"Stopped: {over}. Raise \"budget\" in the config, "
+                            "or start a new conversation.")
                 result = self._call_model()
                 self.usage.add(result.usage)
                 self._append_assistant(result)

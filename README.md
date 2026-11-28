@@ -970,6 +970,27 @@ silkcode env --set deepseek      # store a key (read from $SILKCODE_KEY or promp
 silkcode env --clear deepseek    # remove a stored key
 ```
 
+### Capping what one conversation spends
+
+Set a cap in `~/.silkcode/config.json`. When a conversation reaches it, the agent
+stops before its next model call and says why:
+
+```json
+{
+  "budget": {"session_tokens": 500000, "session_usd": 2.0},
+  "providers": {"deepseek": {"price": {"input": 0.27, "output": 1.10}}}
+}
+```
+
+`price` is US dollars per million prompt (`input`) and completion (`output`) tokens.
+Silk Code ships no prices, because they change and a wrong one would make the cap
+lie. Without a price for the current model, only `session_tokens` is checked. A
+saved conversation keeps its usage when you resume it. After you switch models, the
+new price applies to all of the conversation's tokens, so the dollar figure is an
+estimate. Raise the cap and `/reload` (CLI) or start a new conversation to go on.
+`/usage` shows the estimated cost and the caps. The idea comes from
+[PraisonAI](https://github.com/MervinPraison/PraisonAI)'s `max_budget` (MIT).
+
 ## Isolated sessions: a fork, not your checkout
 
 `silkcode --isolated` runs the session in a throwaway git worktree forked from

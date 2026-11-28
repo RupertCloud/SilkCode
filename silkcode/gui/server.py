@@ -30,6 +30,7 @@ from urllib.parse import parse_qs, urlparse
 from ..tools.images import IMAGE_MARKER, IMAGE_SUFFIXES
 
 from ..agent import Agent, StopReason
+from ..budget import Budget
 from ..agent.loop import DEFAULT_CONTEXT_TOKENS
 from ..config import Config, ConfigError, config_dir
 from ..connections import ConnectionMonitor
@@ -163,6 +164,7 @@ class AgentSession:
             attribution=state.config.data.get("attribution", True),
             lock_owner=self.lock_owner,
             summarizer=_checkpoint_summarizer(state.config),
+            budget=Budget.from_config(state.config.data, provider_cfg),
         )
         if data.get("messages"):
             self.agent.messages = data["messages"]
@@ -570,7 +572,8 @@ class GuiState:
         stop_note = None
         try:
             reply = session.agent.run_turn(text)
-            if session.agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP):
+            if session.agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP,
+                                           StopReason.BUDGET):
                 # the reply is a harness note, not model text: nothing else shows it
                 stop_note = reply
                 session.transcript.append({"kind": "error", "text": reply})
@@ -896,6 +899,7 @@ class GuiState:
         session.agent.provider = build_provider(provider_name, provider_cfg,
                                                 api_key=self.config.api_key_for(provider_cfg))
         session.agent.model = model
+        session.agent.budget = Budget.from_config(self.config.data, provider_cfg)
         session.provider_name, session.spec = provider_name, spec
         session.data["model"] = spec
         self.store.set_active(self.instance, session.id)
