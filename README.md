@@ -870,8 +870,15 @@ the model as `mcp__<server>__<tool>` (approval-gated like medium-risk commands).
 
 ```bash
 silkcode mcp add fetch --command "uvx mcp-server-fetch"
+silkcode mcp add docs --url https://example.com/mcp --header "Authorization: Bearer $TOKEN"
 silkcode mcp                       # list servers and their tools
 ```
+
+A `--command` server runs on your machine and talks over stdio. A `--url` server is
+a hosted one, reached over MCP's Streamable HTTP transport: each message is a POST
+to that URL, and the reply is JSON or a short event stream. Headers are stored in
+`config.json` (owner-only) and sent with every request. Redirects are refused, so
+the headers never reach a host you did not name.
 
 ## Remote sandboxes
 

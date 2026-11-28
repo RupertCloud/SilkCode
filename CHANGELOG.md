@@ -29,6 +29,11 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
   Providers now raise `TransientProviderError` for those failures, so a rejected
   request or a bad key never triggers a switch. Idea from PraisonAI's model
   failover (MIT).
+- **Hosted MCP servers.** `silkcode mcp add <name> --url https://... --header
+  "Authorization: Bearer ..."` connects a server over MCP's Streamable HTTP
+  transport (JSON or event-stream replies, `Mcp-Session-Id` kept across requests,
+  redirects refused). Before, only servers launched as a local command worked.
+  Prompted by PraisonAI's MCP support (MIT); no code copied.
 
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers
