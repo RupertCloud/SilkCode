@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+from enum import Enum
 from typing import Callable
 
 from ..checkpoints import Checkpoints
@@ -11,9 +12,24 @@ from ..permissions import PermissionManager
 from ..providers.base import ChatResult, ModelProvider, ProviderError, ToolCall, Usage
 from ..tools import TOOLS, openai_schemas
 from ..workspace import ToolError, Workspace
+from .loopguard import LoopGuard
 from .prompts import SYSTEM_PROMPT
 
 MAX_STEPS = 40
+
+
+class StopReason(str, Enum):
+    """Why the last turn ended. ERROR means run_turn raised."""
+    DONE = "done"            # the model answered without asking for a tool
+    STOPPED = "stopped"      # the user stopped the turn
+    MAX_STEPS = "max_steps"  # hit MAX_STEPS
+    LOOP = "loop"            # repeated itself after being warned once
+    ERROR = "error"
+
+
+LOOP_WARNING = ("\n\n[Silk Code: you {desc}. Repeating it will not change the result. "
+                "Try a different approach, or stop and tell the user what is blocking you. "
+                "If it happens again, this turn ends.]")
 
 # Context compaction (SRS section 24). Token counts are estimated at ~4
 # characters per token; compaction triggers when the estimate exceeds the
@@ -64,6 +80,8 @@ class Agent:
         self._lock_owner = lock_owner
         self.usage = Usage()
         self.stop_requested = False
+        self.last_stop = StopReason.DONE
+        self._loop_guard = LoopGuard()
         self.max_context_tokens = max_context_tokens
         self.trimmed_messages = 0
         # Per-owner optimistic-concurrency registry for the file tools: this
@@ -117,25 +135,44 @@ class Agent:
         self.provenance.begin(user_input)
         self._note_project_sources()
         self.messages.append({"role": "user", "content": user_input})
+        self.last_stop = StopReason.ERROR  # until a return below says otherwise
+        self._loop_guard.reset()
+        loop_warned = False
+        loop_desc = None
         try:
             for _ in range(MAX_STEPS):
                 result = self._call_model()
                 self.usage.add(result.usage)
                 self._append_assistant(result)
                 if not result.tool_calls:
+                    self.last_stop = StopReason.DONE
                     return result.content
                 for call in result.tool_calls:
                     if self.stop_requested:
                         output = "Cancelled: the user stopped this turn."
+                    elif loop_desc:
+                        output = "Cancelled: the turn ended because the agent was repeating itself."
                     else:
                         output = self._execute_tool(call)
+                        found = self._loop_guard.record(call.name, call.arguments, output)
+                        if found and loop_warned:
+                            loop_desc = found
+                        elif found:
+                            loop_warned = True
+                            output += LOOP_WARNING.format(desc=found)
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": call.id,
                         "content": self._scrub(output),
                     })
                 if self.stop_requested:
+                    self.last_stop = StopReason.STOPPED
                     return "Stopped by user."
+                if loop_desc:
+                    self.last_stop = StopReason.LOOP
+                    return (f"Stopped: the agent {loop_desc}, even after a warning. "
+                            "Try rephrasing the request or adding detail.")
+            self.last_stop = StopReason.MAX_STEPS
             return "Stopped: reached the maximum number of agent steps for one turn."
         finally:
             clear_attribution()  # attribution never outlives the turn

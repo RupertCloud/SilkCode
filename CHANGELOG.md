@@ -6,6 +6,19 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
 
 ## Unreleased — the review that closed its own holes · 2026-11-02
 
+### Added
+- **A stuck agent stops itself.** The same tool call returning the same output 3
+  times in a row, or two calls alternating with the same outputs, now earns the
+  model one warning; repeating again ends the turn. Before, the only brake was the
+  40-step cap, which a looping model burned through on your tokens. A command whose
+  output changes is never flagged. Idea from
+  [PraisonAI](https://github.com/MervinPraison/PraisonAI)'s doom-loop detection
+  (MIT); no code was copied.
+- **Every turn records why it ended.** `Agent.last_stop` is one of `done`,
+  `stopped`, `max_steps`, `loop` or `error`, and the GUI's `turn_done` event carries
+  it as `stop_reason`. A turn that hit the step cap or a loop now says so in the GUI
+  and the REPL; before, that note was returned but never shown.
+
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers
   and a round send button now sit together in a centred card, with Stop in the send

@@ -29,7 +29,7 @@ from urllib.parse import parse_qs, urlparse
 
 from ..tools.images import IMAGE_MARKER, IMAGE_SUFFIXES
 
-from ..agent import Agent
+from ..agent import Agent, StopReason
 from ..agent.loop import DEFAULT_CONTEXT_TOKENS
 from ..config import Config, ConfigError, config_dir
 from ..connections import ConnectionMonitor
@@ -567,8 +567,13 @@ class GuiState:
         def report(event: dict, message: str) -> None:
             self.broadcast({**event, "session": session.id})
             session.transcript.append({"kind": "error", "text": message})
+        stop_note = None
         try:
-            session.agent.run_turn(text)
+            reply = session.agent.run_turn(text)
+            if session.agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP):
+                # the reply is a harness note, not model text: nothing else shows it
+                stop_note = reply
+                session.transcript.append({"kind": "error", "text": reply})
         except AuthError as exc:  # fixable in place: the page asks for the key
             report({"type": "key_needed", "message": str(exc), "provider": exc.provider_name,
                     "hint": exc.hint}, str(exc))
@@ -594,7 +599,8 @@ class GuiState:
                 self._save_session(session)
             finally:
                 self.broadcast({"type": "turn_done", "usage": session.usage_dict(),
-                                "session": session.id})
+                                "stop_reason": session.agent.last_stop.value,
+                                "stop_note": stop_note, "session": session.id})
                 if closing:
                     # close_session asked for this while the turn was running:
                     # now nothing is writing to the project, so the lock can go.

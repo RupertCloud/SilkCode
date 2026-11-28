@@ -1121,6 +1121,18 @@ old tool outputs are truncated first, then the oldest turns are dropped at turn
 boundaries — the current turn and recent results are never touched, and the model is
 told what was trimmed. Check `/usage` for the live context estimate.
 
+### When a turn stops on its own
+
+A turn ends when the model answers without asking for a tool, when you press
+Stop, or after 40 steps. It also ends when the agent is stuck: the same tool call
+returning the same output 3 times in a row, or two calls alternating A, B, A, B
+with the same outputs. The first time, Silk Code adds a warning to the tool result
+so the model can change course; if it repeats again, the turn ends. A command whose
+output keeps changing (a build log, a poll) never counts as stuck. When a turn ends
+at the step limit or on a loop, the GUI and the REPL say so in the conversation.
+The idea comes from [PraisonAI](https://github.com/MervinPraison/PraisonAI)'s
+doom-loop detection (MIT); no code was copied.
+
 ## Permissions and safety
 
 Commands are risk-classified (SRS section 30): read-only commands run automatically;

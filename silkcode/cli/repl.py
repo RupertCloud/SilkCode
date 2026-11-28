@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..version import build_id
 from ..lock import LockError, acquire, release
-from ..agent import Agent
+from ..agent import Agent, StopReason
 from ..config import Config, ConfigError
 from ..providers import ProviderError, build_provider
 from ..context import assemble, build_context
@@ -348,7 +348,9 @@ def _run_repl(path, model_spec, mode, resume, prompt, grants, use_sandbox,
             session["title"] = line[:60]
         try:
             print()
-            agent.run_turn(line)
+            reply = agent.run_turn(line)
+            if agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP):
+                print(f"\n{YELLOW}{reply}{RESET}")
             print()
             if autopush_state["on"]:
                 from ..tools.git import push_if_needed
