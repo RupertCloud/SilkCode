@@ -256,7 +256,8 @@ def _run_repl(path, model_spec, mode, resume, prompt, grants, use_sandbox,
                   session_id=(resume or {}).get("id"),
                   attribution=config.data.get("attribution", True),
                   lock_owner=lock_owner,
-                  summarizer=checkpoint_summarizer(config))
+                  summarizer=checkpoint_summarizer(config),
+                  verify=config.data.get("verify_on_finish", True))
 
     if resume:
         session = resume

@@ -155,3 +155,60 @@ def test_agent_may_create_and_then_edit_new_file_without_reading(tmp_path):
     ])
     agent.run_turn("make new.py")
     assert (tmp_path / "new.py").read_text() == "b"
+
+
+def _failing_suite(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "exit 1"}}))
+
+
+def test_verify_runs_tests_after_edits_and_reopens_turn_on_failure(tmp_path):
+    _failing_suite(tmp_path)
+    agent, provider = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("write_file", path="a.js", content="x")]),
+        ChatResult(content="done"),
+        ChatResult(content="the suite was already failing"),
+    ])
+    agent.verify = True
+    reply = agent.run_turn("make a.js")
+    assert reply == "the suite was already failing"
+    verify_results = [m for m in agent.messages
+                      if m.get("role") == "tool" and m["tool_call_id"].startswith("silk_verify_")]
+    assert len(verify_results) == 1  # once per turn, never a loop
+    assert "$ npm test" in verify_results[0]["content"]
+    assert "they failed" in verify_results[0]["content"]
+
+
+def test_verify_passing_tests_end_the_turn(tmp_path):
+    (tmp_path / "package.json").write_text(json.dumps({"scripts": {"test": "true"}}))
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("write_file", path="a.js", content="x")]),
+        ChatResult(content="done"),
+    ])
+    agent.verify = True
+    assert agent.run_turn("make a.js") == "done"
+    assert any(m.get("tool_call_id", "").startswith("silk_verify_") for m in agent.messages)
+
+
+def test_verify_skipped_when_model_already_ran_tests(tmp_path):
+    _failing_suite(tmp_path)
+    agent, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("write_file", path="a.js", content="x")]),
+        ChatResult(tool_calls=[tc("run_tests")]),
+        ChatResult(content="done, tests fail for an unrelated reason"),
+    ])
+    agent.verify = True
+    agent.run_turn("make a.js")
+    assert not any(m.get("tool_call_id", "").startswith("silk_verify_") for m in agent.messages)
+
+
+def test_verify_skipped_without_edits_or_when_off(tmp_path):
+    _failing_suite(tmp_path)
+    agent, _ = make_agent(tmp_path, [ChatResult(content="just answering")])
+    agent.verify = True
+    assert agent.run_turn("what is this?") == "just answering"
+    agent2, _ = make_agent(tmp_path, [
+        ChatResult(tool_calls=[tc("write_file", path="b.js", content="x")]),
+        ChatResult(content="done"),
+    ])
+    assert agent2.run_turn("make b.js") == "done"  # verify defaults to off
+    assert not any(m.get("tool_call_id", "").startswith("silk_verify_") for m in agent2.messages)

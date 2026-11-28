@@ -163,6 +163,7 @@ class AgentSession:
             attribution=state.config.data.get("attribution", True),
             lock_owner=self.lock_owner,
             summarizer=_checkpoint_summarizer(state.config),
+            verify=state.config.data.get("verify_on_finish", True),
         )
         if data.get("messages"):
             self.agent.messages = data["messages"]
