@@ -20,6 +20,7 @@ Commands:
     silkcode update [--branch B]                           pull updates and hot-apply them
     silkcode sync [path] [--apply]                         check/reconcile a branch that moved
     silkcode version [--json]                              what this install is, and how to update it
+    silkcode audit [path]                                  security report: steering files, hooks, MCP, config
 
 Every subcommand also answers to its flag form - `silkcode -update` and
 `silkcode --update` both run `silkcode update` - except the flags the REPL
@@ -91,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         "sandbox": cmd_sandbox,
         "sync": cmd_sync,
         "version": cmd_version,
+        "audit": cmd_audit,
     }
     if argv:
         name = argv[0] if argv[0] in commands else subcommand_alias(argv[0], commands)
@@ -823,6 +825,26 @@ def cmd_config(argv: list[str]) -> int:
     print("\nBuilt-in providers: " + ", ".join(sorted(Config().providers)))
     print("API keys are read from environment variables (e.g. DEEPSEEK_API_KEY) unless set in the config.")
     return 0
+
+
+def cmd_audit(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="silkcode audit",
+        description="Report what steers the agent in a project: credentials or "
+                    "agent-directed orders in SILKCODE.md, memory and skills; "
+                    "project hooks; MCP servers; config file permissions. "
+                    "Exits 1 when there is a high finding.")
+    parser.add_argument("path", nargs="?", default=".")
+    args = parser.parse_args(argv)
+    from ..audit import audit
+    from ..workspace import Workspace
+    found = audit(Workspace(args.path), Config.load())
+    if not found:
+        print("No findings.")
+        return 0
+    for f in found:
+        print(f"{f.severity.upper():5} {f.where}: {f.what}")
+    return 1 if any(f.severity == "high" for f in found) else 0
 
 
 def cmd_version(argv: list[str]) -> int:
