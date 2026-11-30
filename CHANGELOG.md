@@ -34,6 +34,31 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
   transport (JSON or event-stream replies, `Mcp-Session-Id` kept across requests,
   redirects refused). Before, only servers launched as a local command worked.
   Prompted by PraisonAI's MCP support (MIT); no code copied.
+- **The agent reads a file before it changes it.** `write_file` and `edit_file`
+  now refuse an existing file the agent has not read in this session and tell the
+  model to read it first. New files, and files the agent wrote itself, pass. Before,
+  the model could overwrite a file it had never looked at. Idea from
+  [ECC](https://github.com/affaan-m/ECC)'s GateGuard (MIT); no code was copied.
+- **A turn that changed files runs the tests before it ends.** If the model tries to
+  finish without running the tests since its last edit, Silk Code runs the detected
+  test command once and shows it as a `run_tests` step. When the tests fail, the model
+  gets one more pass to fix them or explain why. Never more than once a turn. On in
+  the CLI and GUI; turn it off with `"verify_on_finish": false` in `config.json`. The
+  swarm and benchmarks are unchanged, since they score the tests themselves. Idea
+  from ECC's verification loop (MIT).
+- **Project hooks.** `.silkcode/hooks.json` can run commands before a matching agent
+  command (`before_command`, and with `"block": true` a failing hook stops it) and
+  after a matching file edit (`after_edit`, with `{path}`). Silk Code asks you once
+  per hooks-file content before any hook runs, and each hook command still passes
+  the permission check. Idea from ECC's hooks (MIT).
+- **Lessons from a fix are offered to memory.** When a command fails in a turn and
+  then passes, its result asks the model to save what fixed it with
+  `remember(kind="failure")` if it is a lesson for the project. The model decides;
+  nothing is saved on its own. Idea from ECC's continuous learning (MIT).
+- **`silkcode audit [path]`** reports credentials and agent-directed orders in
+  `SILKCODE.md`, memory and skills, lists project hooks with their risk and MCP
+  servers with literal secrets in their env, and checks that `config.json` is
+  owner-only. Read-only; exits 1 on a high finding. Idea from ECC's AgentShield (MIT).
 
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers

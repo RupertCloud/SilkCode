@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 from enum import Enum
 from typing import Callable
 
@@ -41,6 +42,17 @@ KEEP_RECENT_TOOL_RESULTS = 6
 CHECKPOINT_MARKER = "[Checkpoint of earlier work, written after context trimming]\n"
 TRUNCATED_TOOL_CHARS = 500
 
+# Check work before finishing: when a turn changed files and the model ends it
+# without having run the tests since, the loop runs them once itself.
+VERIFY_CALL_PREFIX = "silk_verify_"
+VERIFY_FAILED_NOTE = ("\n\n[Silk Code ran the project's tests after your changes and they "
+                      "failed. Fix the failures, or tell the user why you cannot.]")
+EXIT_OK = re.compile(r"^(\[sandbox\] )?exit code: 0$", re.MULTILINE)
+EXIT_FAILED = re.compile(r"^(\[sandbox\] )?exit code: [1-9]\d*$", re.MULTILINE)
+LESSON_NOTE = ("\n\n[Silk Code: this command failed earlier in this turn and passes now. "
+               "If what fixed it is a lesson for this project, not a one-off typo, save it "
+               "with remember(kind=\"failure\"): what failed, why, and what fixed it.]")
+
 # on_event(kind, data): kind in {"text", "tool_start", "tool_result"}
 EventHandler = Callable[[str, object], None]
 
@@ -64,7 +76,10 @@ class Agent:
         summarizer=None,
         budget=None,
         fallbacks=None,
+        verify: bool = False,
     ):
+        # `verify`: run the project's tests once at the end of a turn that
+        # changed files without testing them since (see _verify_before_done).
         # `summarizer` (optional): transcript -> checkpoint text, run on a
         # configured light model (lightmodel.py). When present, turns that
         # compaction is about to drop are summarized into a checkpoint
@@ -116,6 +131,11 @@ class Agent:
             except Exception:
                 pass  # never let redaction setup stop an agent from starting
         self.redact_output = redact_output
+        self.verify = verify
+        from ..hooks import HookRunner
+        self.hooks = HookRunner(permissions)
+        self._unverified_edits = False
+        self._verified_this_turn = False
         system = SYSTEM_PROMPT.format(root=workspace.root, platform=platform.platform())
         if context:
             system += "\n" + context
@@ -150,6 +170,9 @@ class Agent:
         self._failed_over = None
         loop_warned = False
         loop_desc = None
+        self._unverified_edits = False
+        self._verified_this_turn = False
+        self._failed_commands: set[str] = set()
         try:
             for _ in range(MAX_STEPS):
                 over = self.budget.exceeded(self.usage) if self.budget else None
@@ -161,6 +184,8 @@ class Agent:
                 self.usage.add(result.usage)
                 self._append_assistant(result)
                 if not result.tool_calls:
+                    if self._verify_before_done():
+                        continue  # tests failed: the model gets one more look
                     self.last_stop = StopReason.DONE
                     return result.content
                 for call in result.tool_calls:
@@ -193,6 +218,70 @@ class Agent:
         finally:
             clear_attribution()  # attribution never outlives the turn
             self.provenance.end()  # nor does what this turn read
+
+    def _verify_before_done(self) -> bool:
+        """Run the tests once if this turn changed files and nothing has run
+        them since. Returns True when they failed and the model should go on.
+
+        The run is recorded as a run_tests call so the transcript, the GUI and
+        the next turn all see exactly what happened.
+        """
+        if not (self.verify and self._unverified_edits) or self._verified_this_turn \
+                or self.stop_requested:
+            return False
+        self._verified_this_turn = True
+        from ..tools import testing
+        try:
+            command = testing.detect_test_command(self.workspace)
+        except Exception:
+            command = None
+        if not command or not self.permissions.check_command(command):
+            return False
+        call_id = f"{VERIFY_CALL_PREFIX}{len(self.messages)}"
+        args = {"command": command}
+        self.messages.append({"role": "assistant", "content": "", "tool_calls": [{
+            "id": call_id, "type": "function",
+            "function": {"name": "run_tests", "arguments": json.dumps(args)}}]})
+        self.on_event("tool_start", {"name": "run_tests", "args": args})
+        try:
+            output = testing.run_tests(self.workspace, command)
+        except Exception as exc:
+            output = f"Error: {type(exc).__name__}: {exc}"
+        failed = not EXIT_OK.search(output)
+        if failed:
+            output += VERIFY_FAILED_NOTE
+        self._note_source("run_tests", args, output)
+        self.on_event("tool_result", {"name": "run_tests", "output": output})
+        self.messages.append({"role": "tool", "tool_call_id": call_id,
+                              "content": self._scrub(output)})
+        return failed
+
+    def _track_verification(self, tool, args: dict, changed: str | None = None) -> None:
+        """Note whether project files changed since the tests last ran.
+        Silk Code's own state (.silkcode/: memory, plan) does not count."""
+        if tool.kind == "write":
+            if not (changed or "").replace("\\", "/").startswith(".silkcode/"):
+                self._unverified_edits = True
+        elif tool.name == "run_tests":
+            self._unverified_edits = False
+        elif tool.name == "run_command":
+            from ..tools import testing
+            try:
+                test_command = testing.detect_test_command(self.workspace)
+            except Exception:
+                test_command = None
+            if test_command and test_command in str(args.get("command") or ""):
+                self._unverified_edits = False
+
+    def _lesson_nudge(self, command: str, output: str) -> str:
+        """A command that failed and now passes usually means something was
+        learned. Suggest saving it as a failure memory; the model decides."""
+        if EXIT_FAILED.search(output):
+            self._failed_commands.add(command)
+        elif EXIT_OK.search(output) and command in self._failed_commands:
+            self._failed_commands.discard(command)
+            return LESSON_NOTE
+        return ""
 
     def _scrub(self, output: str) -> str:
         """Remove credentials from tool output before it joins the
@@ -446,7 +535,18 @@ class Agent:
                             "step in your plan instead; it runs once the user "
                             "approves and switches mode.")
                 return "User denied permission to run this command."
+            blocked = self.hooks.before_command(self.workspace, command) if command else None
+            if blocked:
+                return blocked
         if getattr(tool, "owner_aware", False):
-            return tool.func(self.workspace, _registry=self._fp_registry,
-                             _owner=self._lock_owner, **args)
-        return tool.func(self.workspace, **args)
+            output = tool.func(self.workspace, _registry=self._fp_registry,
+                               _owner=self._lock_owner, **args)
+        else:
+            output = tool.func(self.workspace, **args)
+        changed = str(self.workspace.relative(resolved)) if tool.kind == "write" else None
+        self._track_verification(tool, args, changed)  # only reached when the tool succeeded
+        if tool.kind == "command" and command and isinstance(output, str):
+            output += self._lesson_nudge(command, output)
+        if tool.kind == "write":
+            output += self.hooks.after_edit(self.workspace, changed)
+        return output

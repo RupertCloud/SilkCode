@@ -166,6 +166,7 @@ class AgentSession:
             summarizer=_checkpoint_summarizer(state.config),
             budget=Budget.from_config(state.config.data, provider_cfg),
             fallbacks=build_fallbacks(state.config, provider_name, model),
+            verify=state.config.data.get("verify_on_finish", True),
         )
         if data.get("messages"):
             self.agent.messages = data["messages"]

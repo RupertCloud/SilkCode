@@ -261,7 +261,8 @@ def _run_repl(path, model_spec, mode, resume, prompt, grants, use_sandbox,
                   lock_owner=lock_owner,
                   summarizer=checkpoint_summarizer(config),
                   budget=Budget.from_config(config.data, provider_cfg),
-                  fallbacks=build_fallbacks(config, provider_name, model))
+                  fallbacks=build_fallbacks(config, provider_name, model),
+                  verify=config.data.get("verify_on_finish", True))
 
     if resume:
         session = resume

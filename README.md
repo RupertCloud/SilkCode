@@ -471,6 +471,7 @@ silkcode mcp [add|remove]                             # manage MCP servers
 silkcode connect github                               # set up GitHub access
 silkcode config                                       # show configuration
 silkcode version [--json]                             # what this install is
+silkcode audit [path]                                 # security report for a project
 ```
 
 REPL commands: `/model`, `/models`, `/mode`, `/new`, `/project`, `/diff`, `/usage`,
@@ -1191,6 +1192,50 @@ medium-risk commands (installs, branch switches) need approval unless you are in
 
 Modes (SRS section 31): `plan` (read-only — see below), `ask` (approve everything),
 `edit` (file edits are free, commands ask), `agent` (autonomous except high-risk).
+
+### Read first, test before done
+
+- **Read before edit.** The agent must read an existing file with `read_file` in the
+  current session before `write_file` or `edit_file` will change it. New files, and
+  files it wrote itself, are exempt.
+- **Tests before the turn ends.** When a turn changed project files and the model
+  finishes without running the tests since, Silk Code runs the detected test command
+  once (pytest, `npm test`, `cargo test`, `go test`, `flutter test`) and shows it as a
+  `run_tests` step. If it fails, the model gets one more pass. Writes under
+  `.silkcode/` (memory, plan) do not count. Set `"verify_on_finish": false` in
+  `config.json` to turn it off.
+- **Lessons from a fix.** A command that fails and later passes in the same turn asks
+  the model to save the lesson with `remember(kind="failure")` if it is worth keeping.
+
+### Project hooks
+
+`.silkcode/hooks.json` runs your own commands around the agent's tools:
+
+```json
+{
+  "before_command": [{"match": "^git push", "run": "pytest -q", "block": true}],
+  "after_edit": [{"match": "\\.py$", "run": "ruff check {path}"}]
+}
+```
+
+`match` is a regular expression on the agent's command (`before_command`) or on the
+edited file's path (`after_edit`). A failing `before_command` hook with
+`"block": true` stops the command and shows the model why. `after_edit` output is
+added to the edit's result, and `{path}` is the file, shell-quoted. The hooks file
+is repository content, so Silk Code asks you once per file content before it runs
+any hook, and every hook command still goes through the permission check. Hooks
+run for local workspaces only.
+
+### Auditing a project
+
+`silkcode audit [path]` is a read-only report on what steers the agent: credentials
+or "ignore your instructions"-style text in `SILKCODE.md`, memory and skills; every
+project hook and its risk; configured MCP servers and any literal secret in their
+env; and whether `config.json` is readable by other users. It exits 1 when there is
+a high finding, so it can gate CI.
+
+These four come from patterns in [ECC](https://github.com/affaan-m/ECC) (MIT):
+GateGuard, its verification loop, its hooks, and AgentShield. No code was copied.
 
 ### Plan first, build second
 
