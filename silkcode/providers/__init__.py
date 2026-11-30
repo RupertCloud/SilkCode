@@ -6,7 +6,7 @@ startup, and the commands people run most often - `sessions`, `config`,
 `env`, `--help` - never talk to a model at all.
 """
 
-from .base import ChatResult, ModelProvider, ProviderError, ToolCall, Usage
+from .base import ChatResult, ModelProvider, ProviderError, ToolCall, TransientProviderError, Usage
 
 # type -> "module:class", resolved on first use
 PROVIDER_TYPES = {
@@ -75,7 +75,28 @@ def build_provider(name: str, cfg: dict, api_key: str | None = None, client=None
     return provider
 
 
+def build_fallbacks(config, provider_name: str, model: str) -> list[tuple[ModelProvider, str]]:
+    """The config's "fallback_models", built and ready, in order. A spec that
+    names the current model, or does not resolve, is skipped: a broken
+    fallback must not stop the configured model from starting."""
+    from ..config import ConfigError
+    fallbacks = []
+    for spec in config.data.get("fallback_models") or []:
+        if spec == "auto":
+            continue  # probing every server on each session start is too slow
+        try:
+            name, cfg, fb_model = config.resolve_model(spec)
+            if (name, fb_model) == (provider_name, model):
+                continue
+            fallbacks.append((build_provider(name, cfg, api_key=config.api_key_for(cfg)), fb_model))
+        except (ConfigError, ProviderError, KeyError, TypeError):
+            continue
+    return fallbacks
+
+
 __all__ = [
+    "TransientProviderError",
+    "build_fallbacks",
     "ChatResult",
     "ModelProvider",
     "OllamaProvider",

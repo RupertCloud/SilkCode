@@ -5,16 +5,34 @@ from __future__ import annotations
 import json
 import platform
 import re
+from enum import Enum
 from typing import Callable
 
 from ..checkpoints import Checkpoints
 from ..permissions import PermissionManager
-from ..providers.base import ChatResult, ModelProvider, ProviderError, ToolCall, Usage
+from ..providers.base import (AuthError, ChatResult, ModelProvider, ProviderError, ToolCall,
+                              TransientProviderError, Usage)
 from ..tools import TOOLS, openai_schemas
 from ..workspace import ToolError, Workspace
+from .loopguard import LoopGuard
 from .prompts import SYSTEM_PROMPT
 
 MAX_STEPS = 40
+
+
+class StopReason(str, Enum):
+    """Why the last turn ended. ERROR means run_turn raised."""
+    DONE = "done"            # the model answered without asking for a tool
+    STOPPED = "stopped"      # the user stopped the turn
+    MAX_STEPS = "max_steps"  # hit MAX_STEPS
+    LOOP = "loop"            # repeated itself after being warned once
+    BUDGET = "budget"        # the conversation's token or dollar cap is used up
+    ERROR = "error"
+
+
+LOOP_WARNING = ("\n\n[Silk Code: you {desc}. Repeating it will not change the result. "
+                "Try a different approach, or stop and tell the user what is blocking you. "
+                "If it happens again, this turn ends.]")
 
 # Context compaction (SRS section 24). Token counts are estimated at ~4
 # characters per token; compaction triggers when the estimate exceeds the
@@ -56,6 +74,8 @@ class Agent:
         lock_owner: str | None = None,
         redact_output: bool = True,
         summarizer=None,
+        budget=None,
+        fallbacks=None,
         verify: bool = False,
     ):
         # `verify`: run the project's tests once at the end of a turn that
@@ -65,6 +85,12 @@ class Agent:
         # compaction is about to drop are summarized into a checkpoint
         # instead of vanishing.
         self.summarizer = summarizer
+        self.budget = budget  # silkcode.budget.Budget, or None for no cap
+        # [(provider, model)] tried in order when the model is unreachable
+        # (TransientProviderError). Sticky for the rest of the turn; the next
+        # turn tries the configured model first again.
+        self.fallbacks: list[tuple[ModelProvider, str]] = list(fallbacks or [])
+        self._failed_over: tuple[ModelProvider, str] | None = None
         self.provider = provider
         self.model = model
         self.workspace = workspace
@@ -79,6 +105,8 @@ class Agent:
         self._lock_owner = lock_owner
         self.usage = Usage()
         self.stop_requested = False
+        self.last_stop = StopReason.DONE
+        self._loop_guard = LoopGuard()
         self.max_context_tokens = max_context_tokens
         self.trimmed_messages = 0
         # Per-owner optimistic-concurrency registry for the file tools: this
@@ -137,30 +165,55 @@ class Agent:
         self.provenance.begin(user_input)
         self._note_project_sources()
         self.messages.append({"role": "user", "content": user_input})
+        self.last_stop = StopReason.ERROR  # until a return below says otherwise
+        self._loop_guard.reset()
+        self._failed_over = None
+        loop_warned = False
+        loop_desc = None
         self._unverified_edits = False
         self._verified_this_turn = False
         self._failed_commands: set[str] = set()
         try:
             for _ in range(MAX_STEPS):
+                over = self.budget.exceeded(self.usage) if self.budget else None
+                if over:
+                    self.last_stop = StopReason.BUDGET
+                    return (f"Stopped: {over}. Raise \"budget\" in the config, "
+                            "or start a new conversation.")
                 result = self._call_model()
                 self.usage.add(result.usage)
                 self._append_assistant(result)
                 if not result.tool_calls:
                     if self._verify_before_done():
                         continue  # tests failed: the model gets one more look
+                    self.last_stop = StopReason.DONE
                     return result.content
                 for call in result.tool_calls:
                     if self.stop_requested:
                         output = "Cancelled: the user stopped this turn."
+                    elif loop_desc:
+                        output = "Cancelled: the turn ended because the agent was repeating itself."
                     else:
                         output = self._execute_tool(call)
+                        found = self._loop_guard.record(call.name, call.arguments, output)
+                        if found and loop_warned:
+                            loop_desc = found
+                        elif found:
+                            loop_warned = True
+                            output += LOOP_WARNING.format(desc=found)
                     self.messages.append({
                         "role": "tool",
                         "tool_call_id": call.id,
                         "content": self._scrub(output),
                     })
                 if self.stop_requested:
+                    self.last_stop = StopReason.STOPPED
                     return "Stopped by user."
+                if loop_desc:
+                    self.last_stop = StopReason.LOOP
+                    return (f"Stopped: the agent {loop_desc}, even after a warning. "
+                            "Try rephrasing the request or adding detail.")
+            self.last_stop = StopReason.MAX_STEPS
             return "Stopped: reached the maximum number of agent steps for one turn."
         finally:
             clear_attribution()  # attribution never outlives the turn
@@ -345,15 +398,37 @@ class Agent:
         schemas = openai_schemas()
         if self.mcp is not None:
             schemas = schemas + self.mcp.tool_schemas()
-        result = None
-        for kind, data in self.provider.stream(self.model, self.messages, tools=schemas):
-            if kind == "text":
-                self.on_event("text", data)
-            elif kind == "result":
-                result = data
-        if result is None:
-            raise ProviderError(f"{self.provider.name}: stream ended without a result")
-        return result
+        candidates = [self._failed_over] if self._failed_over else [(self.provider, self.model)]
+        if not self._failed_over:
+            candidates += self.fallbacks
+        first_error: TransientProviderError | None = None
+        for i, (provider, model) in enumerate(candidates):
+            streamed = False
+            try:
+                result = None
+                for kind, data in provider.stream(model, self.messages, tools=schemas):
+                    if kind == "text":
+                        streamed = True
+                        self.on_event("text", data)
+                    elif kind == "result":
+                        result = data
+                if result is None:
+                    raise ProviderError(f"{provider.name}: stream ended without a result")
+            except (TransientProviderError, AuthError) as exc:
+                # The configured model's key problem is the user's to fix: say so.
+                # A fallback's is only a reason to try the next one.
+                if streamed or (i == 0 and not isinstance(exc, TransientProviderError)):
+                    raise
+                first_error = first_error or exc
+                if i + 1 < len(candidates):
+                    nxt = candidates[i + 1]
+                    self.on_event("notice", f"{provider.name}/{model} is unavailable ({exc}). "
+                                            f"Trying {nxt[0].name}/{nxt[1]} for the rest of this turn.")
+                continue
+            if i > 0:
+                self._failed_over = (provider, model)
+            return result
+        raise first_error
 
     def _append_assistant(self, result: ChatResult) -> None:
         message: dict = {"role": "assistant", "content": result.content or ""}

@@ -132,6 +132,27 @@ A server linked with `silkcode inference link` goes to the front of that order, 
 `auto` reaches for your laptop when you are on its network and falls through to the
 cloud when you are not. The order is configurable via `auto_order` in the config file.
 
+### When a model is down: fallback models
+
+`auto` picks a model when a conversation starts. `fallback_models` covers the
+model going down in the middle of one:
+
+```json
+{"fallback_models": ["qwen", "openrouter/qwen/qwen3-coder", "ollama/qwen2.5-coder"]}
+```
+
+When a model call fails because the provider is unreachable, rate limited (HTTP
+429) or erroring (HTTP 5xx) after its own retries, the agent tries each fallback in
+order and stays on the first one that answers until the turn ends. The next turn
+tries your chosen model again. The conversation shows a notice each time it
+switches. Other failures do not fall back: a rejected request (another HTTP 4xx)
+would fail the same way on another model, and a key problem on your chosen model
+is yours to fix, so Silk Code asks for the key as usual. A fallback with no key is
+skipped. Nothing falls back once the model has started writing its reply, so you
+never see two half answers. Usage is counted as one total, and a `budget` dollar
+cap uses your chosen model's price. Idea from
+[PraisonAI](https://github.com/MervinPraison/PraisonAI)'s model failover (MIT).
+
 To run the models on a *different* machine than the one you are typing on — a phone
 driving a laptop's GPU — see
 [Run the model on your laptop, drive it from your phone](#run-the-model-on-your-laptop-drive-it-from-your-phone).
@@ -850,8 +871,15 @@ the model as `mcp__<server>__<tool>` (approval-gated like medium-risk commands).
 
 ```bash
 silkcode mcp add fetch --command "uvx mcp-server-fetch"
+silkcode mcp add docs --url https://example.com/mcp --header "Authorization: Bearer $TOKEN"
 silkcode mcp                       # list servers and their tools
 ```
+
+A `--command` server runs on your machine and talks over stdio. A `--url` server is
+a hosted one, reached over MCP's Streamable HTTP transport: each message is a POST
+to that URL, and the reply is JSON or a short event stream. Headers are stored in
+`config.json` (owner-only) and sent with every request. Redirects are refused, so
+the headers never reach a host you did not name.
 
 ## Remote sandboxes
 
@@ -970,6 +998,27 @@ silkcode env                     # the same view in the terminal
 silkcode env --set deepseek      # store a key (read from $SILKCODE_KEY or prompted)
 silkcode env --clear deepseek    # remove a stored key
 ```
+
+### Capping what one conversation spends
+
+Set a cap in `~/.silkcode/config.json`. When a conversation reaches it, the agent
+stops before its next model call and says why:
+
+```json
+{
+  "budget": {"session_tokens": 500000, "session_usd": 2.0},
+  "providers": {"deepseek": {"price": {"input": 0.27, "output": 1.10}}}
+}
+```
+
+`price` is US dollars per million prompt (`input`) and completion (`output`) tokens.
+Silk Code ships no prices, because they change and a wrong one would make the cap
+lie. Without a price for the current model, only `session_tokens` is checked. A
+saved conversation keeps its usage when you resume it. After you switch models, the
+new price applies to all of the conversation's tokens, so the dollar figure is an
+estimate. Raise the cap and `/reload` (CLI) or start a new conversation to go on.
+`/usage` shows the estimated cost and the caps. The idea comes from
+[PraisonAI](https://github.com/MervinPraison/PraisonAI)'s `max_budget` (MIT).
 
 ## Isolated sessions: a fork, not your checkout
 
@@ -1121,6 +1170,18 @@ approaches the model's context window (default budget 100K tokens; set
 old tool outputs are truncated first, then the oldest turns are dropped at turn
 boundaries — the current turn and recent results are never touched, and the model is
 told what was trimmed. Check `/usage` for the live context estimate.
+
+### When a turn stops on its own
+
+A turn ends when the model answers without asking for a tool, when you press
+Stop, or after 40 steps. It also ends when the agent is stuck: the same tool call
+returning the same output 3 times in a row, or two calls alternating A, B, A, B
+with the same outputs. The first time, Silk Code adds a warning to the tool result
+so the model can change course; if it repeats again, the turn ends. A command whose
+output keeps changing (a build log, a poll) never counts as stuck. When a turn ends
+at the step limit or on a loop, the GUI and the REPL say so in the conversation.
+The idea comes from [PraisonAI](https://github.com/MervinPraison/PraisonAI)'s
+doom-loop detection (MIT); no code was copied.
 
 ## Permissions and safety
 

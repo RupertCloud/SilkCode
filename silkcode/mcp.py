@@ -1,9 +1,11 @@
-"""Minimal MCP (Model Context Protocol) client over stdio (SRS section 41).
+"""Minimal MCP (Model Context Protocol) client (SRS section 41), over stdio
+or Streamable HTTP.
 
 Servers are configured in config.json:
 
     "mcp_servers": {
-        "fetch": {"command": "uvx", "args": ["mcp-server-fetch"], "env": {}}
+        "fetch": {"command": "uvx", "args": ["mcp-server-fetch"], "env": {}},
+        "docs": {"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ..."}}
     }
 
 Each server's tools are exposed to the model as `mcp__<server>__<tool>`.
@@ -21,6 +23,7 @@ import threading
 from . import __version__
 
 PROTOCOL_VERSION = "2024-11-05"
+HTTP_PROTOCOL_VERSION = "2025-03-26"  # the revision that defined Streamable HTTP
 DEFAULT_TIMEOUT = 30.0
 
 
@@ -139,13 +142,129 @@ class McpServer:
                 self._proc.kill()
 
 
+class McpHttpServer(McpServer):
+    """An MCP server reached over Streamable HTTP: every JSON-RPC message is a
+    POST to one URL, and the answer comes back as JSON or as a short SSE
+    stream. A session id the server hands out on initialize is sent back on
+    every later request. Redirects are not followed, so configured headers
+    (often a bearer token) never reach a host the config did not name."""
+
+    def __init__(self, name: str, url: str, headers: dict | None = None):
+        self.name = sanitize_name(name)
+        self.url = url
+        self.headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        self.tools: list[dict] = []
+        self._session_id: str | None = None
+        self._protocol: str | None = None
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self._client = None
+
+    def start(self, timeout: float = DEFAULT_TIMEOUT) -> None:
+        import httpx
+        if not self.url.startswith(("https://", "http://")):
+            raise McpError(f"{self.name}: url must start with https:// or http://")
+        self._client = httpx.Client(follow_redirects=False)
+        init = self._request("initialize", {
+            "protocolVersion": HTTP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "silkcode", "version": __version__},
+        }, timeout)
+        self._protocol = init.get("protocolVersion") or HTTP_PROTOCOL_VERSION
+        self._notify("notifications/initialized", {})
+        self.tools = self._request("tools/list", {}, timeout).get("tools", [])
+
+    def _post(self, msg: dict, timeout: float):
+        if self._client is None:
+            raise McpError(f"{self.name}: server is not connected")
+        headers = {**self.headers, "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
+        if self._session_id:
+            headers["Mcp-Session-Id"] = self._session_id
+        if self._protocol:
+            headers["MCP-Protocol-Version"] = self._protocol
+        return self._client.stream("POST", self.url, json=msg, headers=headers, timeout=timeout)
+
+    def _request(self, method: str, params: dict, timeout: float = DEFAULT_TIMEOUT) -> dict:
+        import httpx
+        with self._lock:
+            self._next_id += 1
+            msg_id = self._next_id
+        try:
+            with self._post({"jsonrpc": "2.0", "id": msg_id, "method": method,
+                             "params": params}, timeout) as resp:
+                if resp.status_code >= 300:  # a redirect is an error, not a destination
+                    raise McpError(f"{self.name}: '{method}' failed: HTTP {resp.status_code}")
+                if resp.headers.get("mcp-session-id"):
+                    self._session_id = resp.headers["mcp-session-id"]
+                if resp.headers.get("content-type", "").startswith("text/event-stream"):
+                    msg = self._read_sse(resp, msg_id)
+                else:
+                    try:
+                        msg = json.loads(resp.read())
+                    except ValueError as exc:
+                        raise McpError(f"{self.name}: '{method}' returned non-JSON") from exc
+        except httpx.HTTPError as exc:
+            raise McpError(f"{self.name}: '{method}' failed: {exc}") from exc
+        if not isinstance(msg, dict):
+            raise McpError(f"{self.name}: '{method}' returned an unexpected response")
+        if msg.get("error"):
+            raise McpError(f"{self.name}: {msg['error'].get('message', 'unknown error')}")
+        return msg.get("result") or {}
+
+    def _read_sse(self, resp, msg_id: int) -> dict:
+        data: list[str] = []
+        for line in resp.iter_lines():
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip())
+                continue
+            if line or not data:
+                continue  # event:, id:, comments; or a blank line with no data
+            try:
+                msg = json.loads("\n".join(data))
+            except ValueError:
+                msg = None
+            data = []
+            if isinstance(msg, dict) and msg.get("id") == msg_id:
+                return msg
+        raise McpError(f"{self.name}: the event stream ended without a response")
+
+    def _notify(self, method: str, params: dict) -> None:
+        import httpx
+        try:
+            with self._post({"jsonrpc": "2.0", "method": method, "params": params},
+                            DEFAULT_TIMEOUT) as resp:
+                if resp.status_code >= 300:  # a redirect is an error, not a destination
+                    raise McpError(f"{self.name}: '{method}' failed: HTTP {resp.status_code}")
+        except httpx.HTTPError as exc:
+            raise McpError(f"{self.name}: '{method}' failed: {exc}") from exc
+
+    def stop(self) -> None:
+        if self._client is None:
+            return
+        if self._session_id:
+            try:  # end the session politely; servers may answer 405
+                self._client.delete(self.url, timeout=5, headers={
+                    **self.headers, "Mcp-Session-Id": self._session_id})
+            except Exception:
+                pass
+        self._client.close()
+        self._client = None
+
+
+def server_from_config(name: str, cfg: dict) -> McpServer:
+    if cfg.get("url"):
+        return McpHttpServer(name, cfg["url"], cfg.get("headers"))
+    return McpServer(name, cfg.get("command", ""), cfg.get("args"), cfg.get("env"))
+
+
 class McpManager:
     def __init__(self, servers_cfg: dict):
         self.servers: dict[str, McpServer] = {}
         self.errors: dict[str, str] = {}
         self._tool_map: dict[str, tuple[McpServer, str]] = {}
         for name, cfg in servers_cfg.items():
-            server = McpServer(name, cfg.get("command", ""), cfg.get("args"), cfg.get("env"))
+            server = server_from_config(name, cfg)
             try:
                 server.start()
             except McpError as exc:

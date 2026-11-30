@@ -9,9 +9,10 @@ from pathlib import Path
 
 from ..version import build_id
 from ..lock import LockError, acquire, release
-from ..agent import Agent
+from ..agent import Agent, StopReason
+from ..budget import Budget
 from ..config import Config, ConfigError
-from ..providers import ProviderError, build_provider
+from ..providers import ProviderError, build_fallbacks, build_provider
 from ..context import assemble, build_context
 from ..sessions import SessionStore, new_session
 from ..permissions import PermissionManager
@@ -119,6 +120,8 @@ def _on_event(kind: str, data) -> None:
     elif kind == "tool_result":
         first = str(data["output"]).splitlines()[0] if str(data["output"]) else ""
         print(f"{DIM}  → {first[:160]}{RESET}")
+    elif kind == "notice":
+        print(f"\n{YELLOW}{data}{RESET}")
 
 
 def run_repl(path: str, model_spec: str | None, mode: str, resume: dict | None = None,
@@ -257,6 +260,8 @@ def _run_repl(path, model_spec, mode, resume, prompt, grants, use_sandbox,
                   attribution=config.data.get("attribution", True),
                   lock_owner=lock_owner,
                   summarizer=checkpoint_summarizer(config),
+                  budget=Budget.from_config(config.data, provider_cfg),
+                  fallbacks=build_fallbacks(config, provider_name, model),
                   verify=config.data.get("verify_on_finish", True))
 
     if resume:
@@ -349,7 +354,9 @@ def _run_repl(path, model_spec, mode, resume, prompt, grants, use_sandbox,
             session["title"] = line[:60]
         try:
             print()
-            agent.run_turn(line)
+            reply = agent.run_turn(line)
+            if agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP, StopReason.BUDGET):
+                print(f"\n{YELLOW}{reply}{RESET}")
             print()
             if autopush_state["on"]:
                 from ..tools.git import push_if_needed
@@ -398,6 +405,8 @@ def _handle_slash(line: str, agent: Agent, config: Config, session: dict, store:
                 api_key = config.api_key_for(provider_cfg)
                 agent.provider = build_provider(provider_name, provider_cfg, api_key=api_key)
                 agent.model = model
+                agent.budget = Budget.from_config(config.data, provider_cfg)
+                agent.fallbacks = build_fallbacks(config, provider_name, model)
                 session["model"] = arg
                 print(f"Switched to {provider_name}/{model}")
             except ConfigError as exc:
@@ -433,6 +442,12 @@ def _handle_slash(line: str, agent: Agent, config: Config, session: dict, store:
         print(f"tokens: {u.prompt_tokens} prompt + {u.completion_tokens} completion = {u.total_tokens} total")
         print(f"context: ~{agent.context_tokens()} tokens of {agent.max_context_tokens} budget"
               + (f" ({agent.trimmed_messages} old messages trimmed)" if agent.trimmed_messages else ""))
+        if agent.budget:
+            cost = agent.budget.cost(u)
+            caps = [f"{agent.budget.tokens:,} tokens" if agent.budget.tokens else "",
+                    f"${agent.budget.usd:.2f}" if agent.budget.usd else ""]
+            print(("cost: about $%.4f, " % cost if cost is not None else "")
+                  + "budget: " + ", ".join(c for c in caps if c))
     elif cmd == "/revert":
         restored = agent.checkpoints.revert_last()
         if restored:
@@ -520,6 +535,8 @@ def _reload_command(agent: Agent, config: Config, session: dict, mcp) -> object:
         agent.model = model
         from ..agent.loop import DEFAULT_CONTEXT_TOKENS
         agent.max_context_tokens = provider_cfg.get("context_tokens") or DEFAULT_CONTEXT_TOKENS
+        agent.budget = Budget.from_config(config.data, provider_cfg)
+        agent.fallbacks = build_fallbacks(config, provider_name, model)
         session["model"] = spec
         timeout = provider_cfg.get("timeout")
         print(f"provider: {provider_name}/{model}"

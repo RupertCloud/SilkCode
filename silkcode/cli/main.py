@@ -703,16 +703,27 @@ def cmd_mcp(argv: list[str]) -> int:
     if argv and argv[0] == "add":
         parser = argparse.ArgumentParser(prog="silkcode mcp add")
         parser.add_argument("name")
-        parser.add_argument("--command", required=True, help="command line to launch the server, e.g. 'uvx mcp-server-fetch'")
+        where = parser.add_mutually_exclusive_group(required=True)
+        where.add_argument("--command", help="command line to launch the server, e.g. 'uvx mcp-server-fetch'")
+        where.add_argument("--url", help="Streamable HTTP endpoint of a hosted server, e.g. https://example.com/mcp")
         parser.add_argument("--env", action="append", default=[], help="KEY=VALUE environment for the server (repeatable)")
+        parser.add_argument("--header", action="append", default=[],
+                            help="'Name: value' HTTP header sent to a --url server (repeatable)")
         args = parser.parse_args(argv[1:])
         env = {}
         for pair in args.env:
             key, _, value = pair.partition("=")
             env[key] = value
+        headers = {}
+        for pair in args.header:
+            key, _, value = pair.partition(":")
+            headers[key.strip()] = value.strip()
         config = Config.load()
         servers = config.data.setdefault("mcp_servers", {})
-        servers[args.name] = {"command": args.command, **({"env": env} if env else {})}
+        if args.url:
+            servers[args.name] = {"url": args.url, **({"headers": headers} if headers else {})}
+        else:
+            servers[args.name] = {"command": args.command, **({"env": env} if env else {})}
         config.save()
         print(f"Added MCP server '{args.name}'. It will be available in new sessions.")
         return 0

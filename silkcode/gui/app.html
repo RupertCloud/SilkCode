@@ -1286,6 +1286,7 @@ function handleEvent(ev) {
     case "sessions": refreshSessionList(); break;
     case "turn_done":
       streamEl = null; setRunning(false); renderUsage(ev.usage); loadDiff(); loadTree();
+      if (ev.stop_note) addMsg("error", ev.stop_note);
       refreshSessionList(); formatAllMessages();
       break;
     case "reload": init(); break;
