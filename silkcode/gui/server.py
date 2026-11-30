@@ -29,14 +29,15 @@ from urllib.parse import parse_qs, urlparse
 
 from ..tools.images import IMAGE_MARKER, IMAGE_SUFFIXES
 
-from ..agent import Agent
+from ..agent import Agent, StopReason
+from ..budget import Budget
 from ..agent.loop import DEFAULT_CONTEXT_TOKENS
 from ..config import Config, ConfigError, config_dir
 from ..connections import ConnectionMonitor
 from ..context import assemble
 from ..lock import LockError, acquire, lock_state, release
 from ..permissions import PermissionManager
-from ..providers import build_provider
+from ..providers import build_fallbacks, build_provider
 from ..providers.base import AuthError, ProviderError
 from ..lightmodel import checkpoint_summarizer as _checkpoint_summarizer
 from ..project import record_recent_project, remember_workspace, resolve_project
@@ -163,6 +164,8 @@ class AgentSession:
             attribution=state.config.data.get("attribution", True),
             lock_owner=self.lock_owner,
             summarizer=_checkpoint_summarizer(state.config),
+            budget=Budget.from_config(state.config.data, provider_cfg),
+            fallbacks=build_fallbacks(state.config, provider_name, model),
         )
         if data.get("messages"):
             self.agent.messages = data["messages"]
@@ -515,6 +518,9 @@ class GuiState:
             first = output.splitlines()[0] if output else ""
             self.broadcast({"type": "tool_result", "name": data["name"],
                             "output": first[:200], "session": session.id})
+        elif kind == "notice":
+            session.flush_text()
+            self.notify(session, str(data))
 
     def _ask_via_gui(self, prompt: str, session_id: int | None = None,
                      pm: "PermissionManager | None" = None) -> str:
@@ -567,8 +573,14 @@ class GuiState:
         def report(event: dict, message: str) -> None:
             self.broadcast({**event, "session": session.id})
             session.transcript.append({"kind": "error", "text": message})
+        stop_note = None
         try:
-            session.agent.run_turn(text)
+            reply = session.agent.run_turn(text)
+            if session.agent.last_stop in (StopReason.MAX_STEPS, StopReason.LOOP,
+                                           StopReason.BUDGET):
+                # the reply is a harness note, not model text: nothing else shows it
+                stop_note = reply
+                session.transcript.append({"kind": "error", "text": reply})
         except AuthError as exc:  # fixable in place: the page asks for the key
             report({"type": "key_needed", "message": str(exc), "provider": exc.provider_name,
                     "hint": exc.hint}, str(exc))
@@ -594,7 +606,8 @@ class GuiState:
                 self._save_session(session)
             finally:
                 self.broadcast({"type": "turn_done", "usage": session.usage_dict(),
-                                "session": session.id})
+                                "stop_reason": session.agent.last_stop.value,
+                                "stop_note": stop_note, "session": session.id})
                 if closing:
                     # close_session asked for this while the turn was running:
                     # now nothing is writing to the project, so the lock can go.
@@ -890,6 +903,8 @@ class GuiState:
         session.agent.provider = build_provider(provider_name, provider_cfg,
                                                 api_key=self.config.api_key_for(provider_cfg))
         session.agent.model = model
+        session.agent.budget = Budget.from_config(self.config.data, provider_cfg)
+        session.agent.fallbacks = build_fallbacks(self.config, provider_name, model)
         session.provider_name, session.spec = provider_name, spec
         session.data["model"] = spec
         self.store.set_active(self.instance, session.id)

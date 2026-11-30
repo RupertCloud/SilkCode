@@ -6,6 +6,35 @@ where one existed. The project began 2026-08-12 with the SRS and V0.1.
 
 ## Unreleased — the review that closed its own holes · 2026-11-02
 
+### Added
+- **A stuck agent stops itself.** The same tool call returning the same output 3
+  times in a row, or two calls alternating with the same outputs, now earns the
+  model one warning; repeating again ends the turn. Before, the only brake was the
+  40-step cap, which a looping model burned through on your tokens. A command whose
+  output changes is never flagged. Idea from
+  [PraisonAI](https://github.com/MervinPraison/PraisonAI)'s doom-loop detection
+  (MIT); no code was copied.
+- **Every turn records why it ended.** `Agent.last_stop` is one of `done`,
+  `stopped`, `max_steps`, `loop` or `error`, and the GUI's `turn_done` event carries
+  it as `stop_reason`. A turn that hit the step cap or a loop now says so in the GUI
+  and the REPL; before, that note was returned but never shown.
+- **A spending cap per conversation.** `"budget": {"session_tokens": N,
+  "session_usd": X}` in the config stops the agent before the model call that would
+  go over, with stop reason `budget`. The dollar cap uses a per-provider `price`
+  you set (USD per million input and output tokens); Silk Code ships no prices.
+  `/usage` shows the estimated cost. Idea from PraisonAI's `max_budget` (MIT).
+- **Fallback models.** `"fallback_models": [...]` in the config lets a turn go on
+  when its model is unreachable, rate limited or returning 5xx: the agent moves to
+  the next listed model for the rest of the turn and says so in the conversation.
+  Providers now raise `TransientProviderError` for those failures, so a rejected
+  request or a bad key never triggers a switch. Idea from PraisonAI's model
+  failover (MIT).
+- **Hosted MCP servers.** `silkcode mcp add <name> --url https://... --header
+  "Authorization: Bearer ..."` connects a server over MCP's Streamable HTTP
+  transport (JSON or event-stream replies, `Mcp-Session-Id` kept across requests,
+  redirects refused). Before, only servers launched as a local command worked.
+  Prompted by PraisonAI's MCP support (MIT); no code copied.
+
 ### Changed
 - **The GUI composer is one chat card.** The text box, the Model and Mode pickers
   and a round send button now sit together in a centred card, with Stop in the send

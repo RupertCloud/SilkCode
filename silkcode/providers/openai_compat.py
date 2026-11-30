@@ -12,7 +12,8 @@ from typing import Iterator
 
 import httpx
 
-from .base import ChatResult, ModelProvider, ProviderError, StreamEvent, ToolCall, Usage
+from .base import (ChatResult, ModelProvider, ProviderError, StreamEvent, ToolCall,
+                   TransientProviderError, Usage)
 
 # Network errors that are safe to retry. A timeout (ReadTimeout, ConnectTimeout)
 # or a dropped connection (ConnectError, ReadError, RemoteProtocolError) means
@@ -93,7 +94,8 @@ class OpenAICompatProvider(ModelProvider):
                 if self._is_transient_error(exc) and attempt < self.retries:
                     self._sleep_before_retry(attempt)
                     continue
-                raise ProviderError(f"{self.name}: request failed: {exc}") from exc
+                err = TransientProviderError if self._is_transient_error(exc) else ProviderError
+                raise err(f"{self.name}: request failed: {exc}") from exc
             if resp.status_code >= 400:
                 last_error = None
                 if self._should_retry_status(resp.status_code) and attempt < self.retries:
@@ -101,7 +103,8 @@ class OpenAICompatProvider(ModelProvider):
                     continue
                 if resp.status_code in (401, 403):
                     raise self.auth_error(resp.status_code)
-                raise ProviderError(f"{self.name}: HTTP {resp.status_code}: {resp.text[:500]}")
+                err = TransientProviderError if self._should_retry_status(resp.status_code) else ProviderError
+                raise err(f"{self.name}: HTTP {resp.status_code}: {resp.text[:500]}")
             try:
                 data = resp.json()
             except ValueError as exc:
@@ -110,10 +113,10 @@ class OpenAICompatProvider(ModelProvider):
                 if attempt < self.retries:
                     self._sleep_before_retry(attempt)
                     continue
-                raise ProviderError(f"{self.name}: non-JSON response: {resp.text[:500]}") from exc
+                raise TransientProviderError(f"{self.name}: non-JSON response: {resp.text[:500]}") from exc
             return self._parse_response(data)
         # only reached when retries exhausted without returning; keep a clear error
-        raise ProviderError(f"{self.name}: request failed: {last_error or 'unexpected'}")
+        raise TransientProviderError(f"{self.name}: request failed: {last_error or 'unexpected'}")
 
     def _parse_response(self, data: dict) -> ChatResult:
         try:
@@ -171,7 +174,10 @@ class OpenAICompatProvider(ModelProvider):
                         if resp.status_code in (401, 403):
                             raise self.auth_error(resp.status_code)
                         body = resp.read().decode("utf-8", "replace")
-                        raise ProviderError(f"{self.name}: HTTP {resp.status_code}: {body[:500]}")
+                        err = (TransientProviderError
+                               if self._should_retry_status(resp.status_code) and not started
+                               else ProviderError)
+                        raise err(f"{self.name}: HTTP {resp.status_code}: {body[:500]}")
                     for line in resp.iter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -206,7 +212,9 @@ class OpenAICompatProvider(ModelProvider):
                 if not started and attempt < self.retries and self._is_transient_error(exc):
                     self._sleep_before_retry(attempt)
                     continue
-                raise ProviderError(f"{self.name}: stream failed: {exc}") from exc
+                err = (TransientProviderError
+                       if not started and self._is_transient_error(exc) else ProviderError)
+                raise err(f"{self.name}: stream failed: {exc}") from exc
         tool_calls = [
             ToolCall(id=slot["id"] or f"call_{idx}", name=slot["name"], arguments=slot["arguments"] or "{}")
             for idx, slot in sorted(calls.items())
